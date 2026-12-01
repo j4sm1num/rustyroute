@@ -1,6 +1,6 @@
 # rustyroute
 
-Мой traceroute на Rust. Работает на Linux, macOS и Windows, умеет IPv4 и IPv6, отправляет пробы через UDP или ICMP.
+My traceroute in Rust. It runs on Linux, macOS and Windows, supports IPv4 and IPv6, and sends probes over UDP or ICMP.
 
 ```
 $ sudo rustyroute 1.1.1.1
@@ -11,11 +11,11 @@ rustyroute to 1.1.1.1 (1.1.1.1), 30 hops max, 60 byte packets
  4  one.one.one.one (1.1.1.1)  9.102 ms  8.877 ms  9.004 ms
 ```
 
-Несколько хопов опрашиваются одновременно, поэтому трассировка выходит быстрее, чем у обычного `traceroute`.
+Several hops are probed at the same time, so a trace finishes faster than with the regular `traceroute`.
 
-## Установка
+## Installation
 
-Нужен Rust 1.85+ ([rustup.rs](https://rustup.rs)).
+Requires Rust 1.85+ ([rustup.rs](https://rustup.rs)).
 
 **Linux / macOS**
 
@@ -24,9 +24,9 @@ git clone https://github.com/j4sm1num/rustyroute.git && cd rustyroute
 ./install.sh
 ```
 
-Скрипт соберёт программу и положит её в `/usr/local/bin`. Если нужен другой путь, укажите его через `PREFIX=~/.local ./install.sh`. На Linux скрипт ещё выдаёт бинарнику `cap_net_raw`, после этого `sudo` для запуска не нужен.
+The script builds the program and installs it to `/usr/local/bin`. To use a different location, set it with `PREFIX=~/.local ./install.sh`. On Linux the script also grants the binary `cap_net_raw`, so it can run without `sudo`.
 
-Удаление: `./install.sh --uninstall`
+Uninstall: `./install.sh --uninstall`
 
 **Windows** (PowerShell)
 
@@ -34,43 +34,46 @@ git clone https://github.com/j4sm1num/rustyroute.git && cd rustyroute
 powershell -ExecutionPolicy Bypass -File install.ps1
 ```
 
-Программа ставится в `%LOCALAPPDATA%\Programs\rustyroute` и добавляется в PATH. Удаление: тот же скрипт с флагом `-Uninstall`.
+The program is installed to `%LOCALAPPDATA%\Programs\rustyroute` and added to PATH. Uninstall: run the same script with the `-Uninstall` flag.
 
-## Использование
+## Usage
 
 ```
-rustyroute [опции] <хост> [размер_пакета]
+rustyroute [options] <host> [packet_len]
 ```
 
-На macOS (и на Linux без `cap_net_raw`) программу нужно запускать через `sudo`, потому что она работает с raw-сокетами. На Windows права администратора не нужны.
+On macOS (and on Linux without `cap_net_raw`) the program must be run with `sudo`, because it uses raw sockets. On Windows no administrator rights are needed.
 
-| Опция | Что делает | По умолчанию |
+| Option | Description | Default |
 |---|---|---|
-| `-4`, `-6` | только IPv4 / IPv6 | |
-| `-I` | пробы через ICMP | на Windows |
-| `-U` | пробы через UDP | на Linux/macOS |
-| `-f N` | начальный TTL | 1 |
-| `-m N` | максимум хопов | 30 |
-| `-q N` | проб на хоп | 3 |
-| `-w SEC` | время ожидания ответа | 5 |
-| `-N N` | проб одновременно | 16 |
-| `-z MS` | пауза между пробами | 0 |
-| `-p PORT` | начальный UDP-порт | 33434 |
-| `-s ADDR` | адрес источника | |
-| `-n` | не резолвить имена | |
+| `-4`, `-6` | IPv4 / IPv6 only | |
+| `-I` | ICMP probes | on Windows |
+| `-U` | UDP probes (not supported on Windows) | on Linux/macOS |
+| `-M METHOD` | probe method: `icmp` or `udp` | |
+| `-f N` | first TTL | 1 |
+| `-m N` | max hops | 30 |
+| `-q N` | probes per hop | 3 |
+| `-w SEC` | time to wait for a reply | 5 |
+| `-N N` | probes in flight at once | 16 |
+| `-z MS` | pause between probes | 0 |
+| `-p PORT` | base UDP port | 33434 |
+| `-s ADDR` | source address | |
+| `-n` | don't resolve hostnames | |
 
-Полный список выводит `rustyroute --help`.
+`packet_len` is the total probe size in bytes, including the IP header (default 60 for IPv4, 80 for IPv6, max 1500).
 
-Коды выхода: `0` значит, что хост достигнут, `1` — что не достигнут, `2` — что произошла ошибка.
+Run `rustyroute --help` for the full list.
 
-## Сборка и тесты
+Exit codes: `0` means the host was reached, `1` means it was not reached, `2` means an error occurred.
+
+## Building and testing
 
 ```sh
 cargo build --release
 cargo test
 ```
 
-## Что ещё хочу сделать
+## Roadmap
 
-- TCP SYN пробы
-- UDP на Windows
+- TCP SYN probes
+- UDP on Windows
