@@ -36,6 +36,11 @@ impl Error {
     pub fn io(context: &'static str) -> impl FnOnce(io::Error) -> Self {
         move |source| Self::Io { context, source }
     }
+
+    /// stdout reader went away (`rustyroute host | head`)
+    pub fn is_broken_pipe(&self) -> bool {
+        matches!(self, Self::Io { source, .. } if source.kind() == io::ErrorKind::BrokenPipe)
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

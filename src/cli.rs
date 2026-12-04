@@ -3,7 +3,7 @@
 use std::net::IpAddr;
 use std::time::Duration;
 
-use clap::{ArgAction, Parser, ValueEnum};
+use clap::{Parser, ValueEnum};
 
 use crate::error::{Error, Result};
 
@@ -69,9 +69,18 @@ struct Args {
     #[arg(short = 'q', long = "queries", default_value_t = 3)]
     queries: u8,
 
-    /// Seconds to wait for a response to a probe.
-    #[arg(short = 'w', long = "wait", default_value_t = 5.0)]
-    wait: f64,
+    /// How long to wait for a reply, as in Linux traceroute: at most MAX seconds,
+    /// but only HERE times the RTT of a reply from the same hop and NEAR times
+    /// the RTT of a reply from a later hop, when there is one. 0 turns HERE or
+    /// NEAR off. Only MAX applies on Windows.
+    #[arg(
+        short = 'w',
+        long = "wait",
+        value_name = "MAX[,HERE,NEAR]",
+        default_value = "5,3,10",
+        value_parser = parse_wait
+    )]
+    wait: Wait,
 
     /// Number of probes in flight simultaneously.
     #[arg(short = 'N', long = "sim-queries", default_value_t = 16)]
@@ -90,8 +99,49 @@ struct Args {
     source: Option<IpAddr>,
 
     /// Print hop addresses numerically; skip reverse DNS lookups.
-    #[arg(short = 'n', action = ArgAction::SetTrue)]
+    #[arg(short = 'n')]
     numeric: bool,
+
+    /// Don't fragment probes. A hop that can't pass them shows `!F-<mtu>`.
+    #[arg(short = 'F', long = "dont-fragment")]
+    dont_fragment: bool,
+}
+
+/// Reply timeout, see `-w` above.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Wait {
+    pub max: Duration,
+    #[cfg_attr(windows, allow(dead_code))]
+    pub here: f64,
+    #[cfg_attr(windows, allow(dead_code))]
+    pub near: f64,
+}
+
+fn parse_wait(s: &str) -> std::result::Result<Wait, String> {
+    let num = |part: Option<&str>, name: &str, default: f64, max: f64| {
+        let Some(part) = part else {
+            return Ok(default);
+        };
+        match part.trim().parse::<f64>() {
+            Ok(v) if v.is_finite() && (0.0..=max).contains(&v) => Ok(v),
+            _ => Err(format!("{name} must be a number from 0 to {max}")),
+        }
+    };
+    let mut parts = s.split(',');
+    let max = num(parts.next(), "MAX", 5.0, 60.0)?;
+    if max == 0.0 {
+        return Err("MAX must be above 0".into());
+    }
+    let here = num(parts.next(), "HERE", 3.0, 100.0)?;
+    let near = num(parts.next(), "NEAR", 10.0, 100.0)?;
+    if parts.next().is_some() {
+        return Err("expected MAX[,HERE,NEAR]".into());
+    }
+    Ok(Wait {
+        max: Duration::from_secs_f64(max),
+        here,
+        near,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,7 +159,7 @@ pub struct Config {
     pub first_ttl: u8,
     pub max_ttl: u8,
     pub queries: u8,
-    pub wait: Duration,
+    pub wait: Wait,
     pub sim_queries: u16,
     pub send_wait: Duration,
     // not used on windows (no udp there)
@@ -119,6 +169,7 @@ pub struct Config {
     pub numeric: bool,
     // full packet size with ip header, None = default
     pub packet_len: Option<usize>,
+    pub dont_fragment: bool,
 }
 
 // ethernet mtu
@@ -147,9 +198,6 @@ impl Config {
         if a.sim_queries == 0 {
             return invalid("simultaneous queries must be at least 1");
         }
-        if !a.wait.is_finite() || a.wait <= 0.0 || a.wait > 60.0 {
-            return invalid("wait time must be in (0, 60] seconds");
-        }
         if a.send_wait_ms > 10_000 {
             return invalid("send wait must not exceed 10000 ms");
         }
@@ -166,6 +214,14 @@ impl Config {
         } else {
             a.method.unwrap_or_else(Method::platform_default)
         };
+
+        // every udp probe goes to its own port: base + probe number
+        if method == Method::Udp {
+            let probes = (u32::from(a.max_ttl) - u32::from(a.first_ttl) + 1) * u32::from(a.queries);
+            if a.port == 0 || u32::from(a.port) + probes - 1 > u32::from(u16::MAX) {
+                return invalid("UDP ports would run past 65535, use a lower -p");
+            }
+        }
 
         let family = match (a.ipv4, a.ipv6) {
             (true, _) => Family::V4,
@@ -185,13 +241,14 @@ impl Config {
             first_ttl: a.first_ttl,
             max_ttl: a.max_ttl,
             queries: a.queries,
-            wait: Duration::from_secs_f64(a.wait),
+            wait: a.wait,
             sim_queries: a.sim_queries,
             send_wait: Duration::from_millis(a.send_wait_ms),
             port: a.port,
             source: a.source,
             numeric: a.numeric,
             packet_len: a.packet_len,
+            dont_fragment: a.dont_fragment,
         })
     }
 }
@@ -202,7 +259,59 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Config> {
         let argv = std::iter::once("rustyroute").chain(args.iter().copied());
-        Config::try_from_args(Args::try_parse_from(argv).expect("clap parse"))
+        match Args::try_parse_from(argv) {
+            Ok(a) => Config::try_from_args(a),
+            Err(e) => Err(Error::InvalidArgument(e.to_string())),
+        }
+    }
+
+    #[test]
+    fn definition_is_valid() {
+        <Args as clap::CommandFactory>::command().debug_assert();
+    }
+
+    #[test]
+    fn wait_like_linux_traceroute() {
+        let w = |s: &str| parse(&["-w", s, "h"]).map(|c| c.wait);
+        let default = parse(&["h"]).unwrap().wait;
+        assert_eq!(
+            default,
+            Wait {
+                max: Duration::from_secs(5),
+                here: 3.0,
+                near: 10.0
+            }
+        );
+        // only MAX given: HERE and NEAR keep their defaults
+        assert_eq!(
+            w("2").unwrap(),
+            Wait {
+                max: Duration::from_secs(2),
+                ..default
+            }
+        );
+        assert_eq!(
+            w("1.5,0,0").unwrap(),
+            Wait {
+                max: Duration::from_millis(1500),
+                here: 0.0,
+                near: 0.0
+            }
+        );
+        assert!(w("0").is_err());
+        assert!(w("5,3,10,1").is_err());
+        assert!(w("5,-1").is_err());
+        assert!(w("inf").is_err());
+    }
+
+    #[test]
+    fn udp_ports_must_fit() {
+        // 30 hops * 3 queries = ports 65400..65489
+        assert!(parse(&["-U", "-p", "65400", "h"]).is_ok());
+        assert!(parse(&["-U", "-p", "65500", "h"]).is_err());
+        assert!(parse(&["-U", "-p", "0", "h"]).is_err());
+        // icmp doesn't use ports
+        assert!(parse(&["-I", "-p", "65500", "h"]).is_ok());
     }
 
     #[test]
@@ -220,6 +329,7 @@ mod tests {
         assert_eq!(parse(&["-I", "h"]).unwrap().method, Method::Icmp);
         assert_eq!(parse(&["-U", "h"]).unwrap().method, Method::Udp);
         assert_eq!(parse(&["-M", "icmp", "h"]).unwrap().method, Method::Icmp);
+        assert!(parse(&["-F", "h"]).unwrap().dont_fragment);
     }
 
     #[test]

@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    ICMP_ECHO_REPLY, ICMPV6_ECHO_REPLY_LH, IP_OPTION_INFORMATION, Icmp6CreateFile, Icmp6SendEcho2,
-    IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho2Ex,
+    ICMP_ECHO_REPLY, ICMPV6_ECHO_REPLY_LH, IP_FLAG_DF, IP_OPTION_INFORMATION, Icmp6CreateFile,
+    Icmp6SendEcho2, IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho2Ex,
 };
 use windows_sys::Win32::Networking::WinSock::{AF_INET6, SOCKADDR_IN6};
 
@@ -43,6 +43,8 @@ pub struct WindowsProber {
     payload: Vec<u8>,
     timeout_ms: u32,
     send_wait: Duration,
+    // IP_OPTION_INFORMATION flags, DF for -F
+    flags: u8,
 }
 
 impl WindowsProber {
@@ -52,9 +54,13 @@ impl WindowsProber {
                 "only ICMP probes (-I) are supported on Windows",
             ));
         }
+        if cfg.dont_fragment && target.is_ipv6() {
+            return Err(Error::Unsupported("-F works only with IPv4 on Windows"));
+        }
         // check that icmp works before we start
         IcmpHandle::open(target.is_ipv6())?;
-        let timeout_ms = u32::try_from(cfg.wait.as_millis())
+        // the calls block for the whole timeout, so HERE/NEAR from -w can't apply
+        let timeout_ms = u32::try_from(cfg.wait.max.as_millis())
             .unwrap_or(u32::MAX)
             .max(1);
         Ok(Self {
@@ -63,6 +69,11 @@ impl WindowsProber {
             payload: packet::make_payload(size.payload),
             timeout_ms,
             send_wait: cfg.send_wait,
+            flags: if cfg.dont_fragment {
+                IP_FLAG_DF as u8
+            } else {
+                0
+            },
         })
     }
 
@@ -71,7 +82,7 @@ impl WindowsProber {
         let opts = IP_OPTION_INFORMATION {
             Ttl: ttl,
             Tos: 0,
-            Flags: 0,
+            Flags: self.flags,
             OptionsSize: 0,
             OptionsData: ptr::null_mut(),
         };
@@ -197,7 +208,8 @@ fn map_status(status: u32, ipv6: bool) -> Option<ReplyKind> {
         }
         status::DEST_PROT_UNREACHABLE => ReplyKind::Unreachable(Unreachable::Protocol),
         status::DEST_PORT_UNREACHABLE => ReplyKind::Unreachable(Unreachable::Port),
-        status::PACKET_TOO_BIG => ReplyKind::Unreachable(Unreachable::FragmentationNeeded),
+        // windows doesn't pass the next-hop mtu through
+        status::PACKET_TOO_BIG => ReplyKind::Unreachable(Unreachable::FragmentationNeeded(0)),
         _ => return None,
     })
 }

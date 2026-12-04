@@ -10,6 +10,7 @@ use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::net::IpAddr;
 
+use crate::packet::Unreachable;
 use crate::probe::ReplyKind;
 use crate::trace::Hop;
 
@@ -36,17 +37,21 @@ pub fn format_hop<'a>(hop: &Hop, mut name_of: impl FnMut(IpAddr) -> Option<&'a s
             line.push_str(" *");
             continue;
         };
+        // write to String never fails
         if last_from != Some(r.from) {
-            let name = name_of(r.from).map_or_else(|| r.from.to_string(), str::to_owned);
-            // write to String never fails
-            let _ = write!(line, " {name} ({})", r.from);
+            let _ = match name_of(r.from) {
+                Some(name) => write!(line, " {name} ({})", r.from),
+                None => write!(line, " {0} ({0})", r.from),
+            };
             last_from = Some(r.from);
         }
         let _ = write!(line, "  {:.3} ms", r.rtt.as_secs_f64() * 1000.0);
-        if let ReplyKind::Unreachable(u) = r.kind {
-            let ann = u.annotation();
-            if !ann.is_empty() {
-                let _ = write!(line, " {ann}");
+        match r.kind {
+            ReplyKind::Unreachable(Unreachable::Port)
+            | ReplyKind::TimeExceeded
+            | ReplyKind::EchoReply => {}
+            ReplyKind::Unreachable(u) => {
+                let _ = write!(line, " {u}");
             }
         }
     }
@@ -58,7 +63,6 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::packet::Unreachable;
     use crate::probe::Reply;
 
     #[allow(clippy::unnecessary_wraps)]
@@ -87,6 +91,22 @@ mod tests {
         assert_eq!(
             line,
             " 3  gw.lan (10.0.0.1)  1.234 ms  1.500 ms * 10.0.0.2 (10.0.0.2)  2.000 ms !H"
+        );
+    }
+
+    #[test]
+    fn shows_mtu_from_frag_needed() {
+        let hop = Hop {
+            ttl: 4,
+            replies: vec![reply(
+                9,
+                500,
+                ReplyKind::Unreachable(Unreachable::FragmentationNeeded(1400)),
+            )],
+        };
+        assert_eq!(
+            format_hop(&hop, |_| None),
+            " 4  10.0.0.9 (10.0.0.9)  0.500 ms !F-1400"
         );
     }
 

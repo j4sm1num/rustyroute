@@ -6,6 +6,11 @@ use crate::cli::Config;
 use crate::error::Result;
 use crate::probe::{PacketSize, Prober};
 
+#[cfg(not(any(unix, windows)))]
+compile_error!("rustyroute supports Unix and Windows only");
+
+#[cfg(unix)]
+mod privs;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
@@ -20,10 +25,5 @@ pub fn create(cfg: &Config, target: IpAddr, size: PacketSize) -> Result<Box<dyn 
     #[cfg(windows)]
     {
         Ok(Box::new(windows::WindowsProber::new(cfg, target, size)?))
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = (cfg, target, size);
-        Err(crate::error::Error::Unsupported("unsupported platform"))
     }
 }

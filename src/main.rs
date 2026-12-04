@@ -22,8 +22,11 @@ fn main() -> ExitCode {
     match Config::from_env().and_then(|cfg| run(&cfg)) {
         Ok(Outcome::Reached) => ExitCode::SUCCESS,
         Ok(Outcome::NotReached) => ExitCode::from(1),
+        // whoever read the output has what they wanted, nothing to complain about
+        Err(e) if e.is_broken_pipe() => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("rustyroute: {e}");
+            // eprintln! would panic if stderr is closed
+            let _ = writeln!(io::stderr(), "rustyroute: {e}");
             ExitCode::from(2)
         }
     }
@@ -34,15 +37,14 @@ fn run(cfg: &Config) -> Result<Outcome> {
     let size = PacketSize::new(cfg.packet_len, target.is_ipv6(), cfg.method);
     let mut prober = backend::create(cfg, target, size)?;
 
-    // header to stderr like in traceroute
-    output::header(
+    // header to stderr like in traceroute. if stderr is closed, just go on
+    let _ = output::header(
         &mut io::stderr().lock(),
         &cfg.host,
         target,
         cfg.max_ttl,
         size.total,
-    )
-    .map_err(Error::io("write failed"))?;
+    );
 
     let mut names = ReverseResolver::default();
     let mut stdout = io::stdout().lock();

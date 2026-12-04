@@ -96,7 +96,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::cli::{Family, Method};
+    use crate::cli::{Family, Method, Wait};
     use crate::packet::Unreachable;
 
     const TARGET: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 99));
@@ -141,13 +141,18 @@ mod tests {
             first_ttl: 1,
             max_ttl: 30,
             queries: 3,
-            wait: Duration::from_secs(1),
+            wait: Wait {
+                max: Duration::from_secs(1),
+                here: 3.0,
+                near: 10.0,
+            },
             sim_queries,
             send_wait: Duration::ZERO,
             port: 33434,
             source: None,
             numeric: true,
             packet_len: None,
+            dont_fragment: false,
         }
     }
 

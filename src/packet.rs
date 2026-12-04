@@ -6,6 +6,7 @@
 //! On Windows the system does this itself, only the types are used there.
 #![cfg_attr(windows, allow(dead_code))]
 
+use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 pub const IPV4_HEADER_LEN: usize = 20;
@@ -26,6 +27,7 @@ mod v4 {
 
 mod v6 {
     pub const DEST_UNREACHABLE: u8 = 1;
+    pub const PACKET_TOO_BIG: u8 = 2;
     pub const TIME_EXCEEDED: u8 = 3;
     pub const ECHO_REQUEST: u8 = 128;
     pub const ECHO_REPLY: u8 = 129;
@@ -39,20 +41,22 @@ pub enum Unreachable {
     Protocol,
     /// For udp probes this means we reached the target.
     Port,
-    FragmentationNeeded,
+    /// Packet too big and can't be fragmented. Holds the next-hop MTU
+    /// if the router sent it, 0 if not (old routers, windows).
+    FragmentationNeeded(u16),
     SourceRouteFailed,
     AdminProhibited,
     Other(u8),
 }
 
 impl Unreachable {
-    fn from_v4_code(code: u8) -> Self {
+    fn from_v4_code(code: u8, next_hop_mtu: u16) -> Self {
         match code {
             0 | 6 | 11 => Self::Network,
             1 | 7 | 12 => Self::Host,
             2 => Self::Protocol,
             3 => Self::Port,
-            4 => Self::FragmentationNeeded,
+            4 => Self::FragmentationNeeded(next_hop_mtu),
             5 => Self::SourceRouteFailed,
             9 | 10 | 13 => Self::AdminProhibited,
             c => Self::Other(c),
@@ -68,18 +72,22 @@ impl Unreachable {
             c => Self::Other(c),
         }
     }
+}
 
-    /// Marker like in traceroute output, e.g. `!H`.
-    pub fn annotation(self) -> String {
+/// Marker like in traceroute output, e.g. `!H` or `!F-1400`.
+/// Port unreachable is the normal end of a udp trace, so it prints nothing.
+impl fmt::Display for Unreachable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Network => "!N".into(),
-            Self::Host => "!H".into(),
-            Self::Protocol => "!P".into(),
-            Self::Port => String::new(),
-            Self::FragmentationNeeded => "!F".into(),
-            Self::SourceRouteFailed => "!S".into(),
-            Self::AdminProhibited => "!X".into(),
-            Self::Other(c) => format!("!<{c}>"),
+            Self::Network => f.write_str("!N"),
+            Self::Host => f.write_str("!H"),
+            Self::Protocol => f.write_str("!P"),
+            Self::Port => Ok(()),
+            Self::FragmentationNeeded(0) => f.write_str("!F"),
+            Self::FragmentationNeeded(mtu) => write!(f, "!F-{mtu}"),
+            Self::SourceRouteFailed => f.write_str("!S"),
+            Self::AdminProhibited => f.write_str("!X"),
+            Self::Other(c) => write!(f, "!<{c}>"),
         }
     }
 }
@@ -214,7 +222,10 @@ pub fn parse_icmpv4(packet: &[u8]) -> Option<Parsed> {
             });
         }
         v4::TIME_EXCEEDED => ReplyKind::TimeExceeded,
-        v4::DEST_UNREACHABLE => ReplyKind::Unreachable(Unreachable::from_v4_code(code)),
+        // next-hop mtu sits in the unused half of the header (rfc 1191)
+        v4::DEST_UNREACHABLE => {
+            ReplyKind::Unreachable(Unreachable::from_v4_code(code, be16(icmp, 6).unwrap_or(0)))
+        }
         _ => return None,
     };
 
@@ -246,6 +257,13 @@ pub fn parse_icmpv6(icmp: &[u8]) -> Option<Parsed> {
         }
         v6::TIME_EXCEEDED => ReplyKind::TimeExceeded,
         v6::DEST_UNREACHABLE => ReplyKind::Unreachable(Unreachable::from_v6_code(code)),
+        // routers never fragment ipv6, they send this instead. mtu is 32 bit here
+        v6::PACKET_TOO_BIG => {
+            let mtu = (u32::from(be16(icmp, 4)?) << 16) | u32::from(be16(icmp, 6)?);
+            ReplyKind::Unreachable(Unreachable::FragmentationNeeded(
+                u16::try_from(mtu).unwrap_or(u16::MAX),
+            ))
+        }
         _ => return None,
     };
 
@@ -369,6 +387,39 @@ mod tests {
         pkt.extend_from_slice(&[0x80, 0x00, 0x82, 0x9b, 0, 0, 0, 0]);
         let p = parse_icmpv6(&pkt).unwrap();
         assert_eq!(p.kind, ReplyKind::Unreachable(Unreachable::Port));
+    }
+
+    #[test]
+    fn v4_frag_needed_keeps_next_hop_mtu() {
+        let mut pkt = ipv4_header_bytes(PROTO_ICMP, [10, 0, 0, 254], [10, 0, 0, 1]);
+        // code 4, mtu 1400 = 0x0578
+        pkt.extend_from_slice(&[v4::DEST_UNREACHABLE, 4, 0, 0, 0, 0, 0x05, 0x78]);
+        pkt.extend_from_slice(&ipv4_header_bytes(PROTO_UDP, [10, 0, 0, 1], [1, 1, 1, 1]));
+        pkt.extend_from_slice(&[0xc0, 0x00, 0x82, 0x9a, 0, 0, 0, 0]);
+        let p = parse_icmpv4(&pkt).unwrap();
+        let kind = ReplyKind::Unreachable(Unreachable::FragmentationNeeded(1400));
+        assert_eq!(p.kind, kind);
+        assert_eq!(
+            Unreachable::FragmentationNeeded(1400).to_string(),
+            "!F-1400"
+        );
+        assert_eq!(Unreachable::FragmentationNeeded(0).to_string(), "!F");
+        assert_eq!(Unreachable::Port.to_string(), "");
+    }
+
+    #[test]
+    fn parses_v6_packet_too_big() {
+        let dst: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        // mtu 1280
+        let mut pkt = vec![v6::PACKET_TOO_BIG, 0, 0, 0, 0, 0, 0x05, 0x00];
+        pkt.extend_from_slice(&ipv6_header_bytes(PROTO_ICMPV6, dst));
+        pkt.extend_from_slice(&[v6::ECHO_REQUEST, 0, 0, 0, 0x11, 0x22, 0, 9]);
+        let p = parse_icmpv6(&pkt).unwrap();
+        assert_eq!(
+            p.kind,
+            ReplyKind::Unreachable(Unreachable::FragmentationNeeded(1280))
+        );
+        assert_eq!(p.probe_dst, Some(IpAddr::V6(dst)));
     }
 
     #[test]
